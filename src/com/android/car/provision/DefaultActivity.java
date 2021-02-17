@@ -45,9 +45,12 @@ import android.os.Bundle;
 import android.os.UserHandle;
 import android.os.UserManager;
 import android.provider.Settings;
+import android.provider.Settings.SettingNotFoundException;
 import android.util.Log;
 import android.view.View;
+import android.widget.ArrayAdapter;
 import android.widget.Button;
+import android.widget.Spinner;
 import android.widget.TextView;
 
 import com.android.car.setupwizardlib.util.CarDrivingStateMonitor;
@@ -63,7 +66,7 @@ import java.util.List;
  * <ul>
  *   <li>Shows UI where user can confirm setup.
  *   <li>Listen to UX restriction events, so it exits setup when the car moves.
- *   <li>Add option to setup manage-provision mode.
+ *   <li>Add option to setup managed-provisioning mode.
  *   <li>Sets car-specific properties.
  * </ul>
  */
@@ -87,16 +90,15 @@ public final class DefaultActivity extends Activity {
 
     private static final List<DpcInfo> sSupportedDpcApps = new ArrayList<>(2);
 
-    private static final String TEST_DPC_NAME = "TestDPC";
+    private static final String TEST_DPC_NAME = "TestDPC (downloadable)";
     private static final String TEST_DPC_PACKAGE = "com.afwsamples.testdpc";
     private static final String TEST_DPC_LEGACY_ACTIVITY = TEST_DPC_PACKAGE
             + ".SetupManagementLaunchActivity";
     private static final String TEST_DPC_RECEIVER = TEST_DPC_PACKAGE
             + ".DeviceAdminReceiver";
-    private static final String LOCAL_TEST_DPC_NAME = "LocalTestDPC";
+    private static final String LOCAL_TEST_DPC_NAME = "TestDPC (local only)";
 
     static {
-        // TODO(b/170333009): add a UI with multiple options once AAOS provides a CarTestDPC app.
         DpcInfo testDpc = new DpcInfo(TEST_DPC_NAME,
                 TEST_DPC_PACKAGE,
                 TEST_DPC_LEGACY_ACTIVITY,
@@ -110,8 +112,8 @@ public final class DefaultActivity extends Activity {
                 TEST_DPC_RECEIVER,
                 /* checkSum= */ null,
                 /* downloadUrl = */ null);
-        sSupportedDpcApps.add(localTestDpc);
         sSupportedDpcApps.add(testDpc);
+        sSupportedDpcApps.add(localTestDpc);
     }
 
     private CarDrivingStateMonitor mCarDrivingStateMonitor;
@@ -119,6 +121,7 @@ public final class DefaultActivity extends Activity {
     private TextView mErrorsTextView;
     private Button mFinishSetupButton;
     private Button mFactoryResetButton;
+    private Spinner mDpcAppsSpinner;
     private Button mLegacyProvisioningWorkflowButton;
     private Button mProvisioningWorkflowButton;
 
@@ -138,6 +141,14 @@ public final class DefaultActivity extends Activity {
         Log.i(TAG, "onCreate() for user " + userId + " Intent: " + getIntent());
 
         if (userId == UserHandle.USER_SYSTEM && UserManager.isHeadlessSystemUserMode()) {
+            Log.i(TAG, "onCreate(): skipping UI on headless system user");
+            finishSetup();
+            return;
+        }
+
+        DevicePolicyManager dpm = getSystemService(DevicePolicyManager.class);
+        if (dpm.isDeviceManaged()) {
+            Log.i(TAG, "onCreate(): skipping UI on managed device");
             finishSetup();
             return;
         }
@@ -148,16 +159,17 @@ public final class DefaultActivity extends Activity {
         mErrorsTextView = findViewById(R.id.error_message);
         mFinishSetupButton = findViewById(R.id.finish_setup);
         mFactoryResetButton = findViewById(R.id.factory_reset);
+        mDpcAppsSpinner = findViewById(R.id.dpc_apps);
         mLegacyProvisioningWorkflowButton = findViewById(R.id.legacy_provision_workflow);
         mProvisioningWorkflowButton = findViewById(R.id.provision_workflow);
 
         mLegacyProvisioningWorkflowButton
-        .setOnClickListener((v) -> launchLegacyProvisioningWorkflow());
+                .setOnClickListener((v) -> launchLegacyProvisioningWorkflow());
         mProvisioningWorkflowButton.setOnClickListener((v) -> launchProvisioningWorkflow());
         mFinishSetupButton.setOnClickListener((v) -> finishSetup());
         mFactoryResetButton.setOnClickListener((v) -> factoryReset());
 
-        setMananagedProvisioning();
+        setManagedProvisioning(dpm);
         startMonitor();
     }
 
@@ -188,14 +200,21 @@ public final class DefaultActivity extends Activity {
         }
     }
 
-    private void setMananagedProvisioning() {
+    private void setManagedProvisioning(DevicePolicyManager dpm) {
+        String[] appNames = new String[sSupportedDpcApps.size()];
+        for (int i = 0; i < sSupportedDpcApps.size(); i++) {
+            appNames[i] = sSupportedDpcApps.get(i).name;
+        }
+
+        mDpcAppsSpinner.setAdapter(new ArrayAdapter<String>(this,
+                android.R.layout.simple_spinner_item, appNames));
+
         if (!getPackageManager()
                 .hasSystemFeature(PackageManager.FEATURE_DEVICE_ADMIN)) {
             Log.i(TAG, "Disabling provisioning buttons because device does not have the "
                     + PackageManager.FEATURE_DEVICE_ADMIN + " feature");
             return;
         }
-        DevicePolicyManager dpm = getSystemService(DevicePolicyManager.class);
         if (!dpm.isProvisioningAllowed(DevicePolicyManager.ACTION_PROVISION_MANAGED_DEVICE)) {
             Log.w(TAG, "Disabling provisioning buttons because device cannot be provisioned - "
                     + "it can only be set on first boot");
@@ -260,17 +279,52 @@ public final class DefaultActivity extends Activity {
     private void provisionUserAndDevice() {
         Log.d(TAG, "setting Settings properties");
         // Add a persistent setting to allow other apps to know the device has been provisioned.
-        Settings.Global.putInt(getContentResolver(), Settings.Global.DEVICE_PROVISIONED, 1);
-        Settings.Secure.putInt(getContentResolver(), Settings.Secure.USER_SETUP_COMPLETE, 1);
+        if (!isDeviceProvisioned()) {
+            Settings.Global.putInt(getContentResolver(), Settings.Global.DEVICE_PROVISIONED, 1);
+        }
+
+        maybeMarkSystemUserSetupComplete();
+        Log.v(TAG, "Marking USER_SETUP_COMPLETE for user " + getUserId());
+        markUserSetupComplete(this);
 
         // Set car-specific properties
         setCarSetupInProgress(false);
         Settings.Secure.putInt(getContentResolver(), KEY_ENABLE_INITIAL_NOTICE_SCREEN_TO_USER, 0);
     }
 
+    private boolean isDeviceProvisioned() {
+        try {
+            return Settings.Global.getInt(getContentResolver(),
+                    Settings.Global.DEVICE_PROVISIONED) == 1;
+        } catch (SettingNotFoundException e) {
+            Log.wtf(TAG, "DEVICE_PROVISIONED is not found.");
+            return false;
+        }
+    }
+
+    private boolean isUserSetupComplete(Context context) {
+        return Settings.Secure.getInt(context.getContentResolver(),
+                Settings.Secure.USER_SETUP_COMPLETE, /* default= */ 0) == 1;
+    }
+
+    private void maybeMarkSystemUserSetupComplete() {
+        Context systemUserContext = getApplicationContext().createContextAsUser(
+                UserHandle.SYSTEM, /* flags= */ 0);
+        if (!isUserSetupComplete(systemUserContext) && getUserId() != UserHandle.USER_SYSTEM
+                && UserManager.isHeadlessSystemUserMode()) {
+            Log.v(TAG, "Marking USER_SETUP_COMPLETE for system user");
+            markUserSetupComplete(systemUserContext);
+        }
+    }
+
     private void setCarSetupInProgress(boolean inProgress) {
         Settings.Secure.putInt(getContentResolver(), KEY_SETUP_WIZARD_IN_PROGRESS,
                 inProgress ? 1 : 0);
+    }
+
+    private void markUserSetupComplete(Context context) {
+        Settings.Secure.putInt(context.getContentResolver(),
+                Settings.Secure.USER_SETUP_COMPLETE, 1);
     }
 
     private void exitSetup() {
@@ -298,8 +352,7 @@ public final class DefaultActivity extends Activity {
     }
 
     private DpcInfo getSelectedDpcInfo() {
-        // TODO(b/170333009): add a UI with multiple options once AAOS provides a CarTestDPC app.
-        return sSupportedDpcApps.get(0);
+        return sSupportedDpcApps.get(mDpcAppsSpinner.getSelectedItemPosition());
     }
 
     private void launchLegacyProvisioningWorkflow() {
